@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""The Funniest Gym Excuse.
+"""One funny gym excuse, printed to a file.
 
-Writes one funny one-line excuse for skipping the gym today, to
-entry.txt in the output directory.
+This program writes a single one-line excuse for skipping the gym
+to ``entry.txt`` inside the output directory.
 
-Standard library only. Deterministic: no network, no clock, no randomness.
-The entry line is a fixed constant below.
+It uses only the standard library, touches no network, reads no
+clock and rolls no dice, so every run produces the same bytes.
+The excuse itself is a fixed string defined below.
 """
 
 import argparse
+import os
 import sys
 import unicodedata
 from pathlib import Path
@@ -18,190 +20,256 @@ ENTRY = (
     "the gym today rather than hurt its feelings."
 )
 
-MAX_CHARS = 200
+CHAR_LIMIT = 200
+FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
-def validate(text: str) -> None:
-    """Gate: exactly one line, 1-200 chars, non-blank, no control/format
-    characters, valid UTF-8-encodable text.
+def _is_forbidden(ch: str) -> bool:
+    """True when a character belongs to a category banned from the line."""
+    return unicodedata.category(ch) in FORBIDDEN_CATEGORIES
 
-    Raises ValueError with a clear reason on any failure.
-    """
-    if not isinstance(text, str):
-        raise ValueError("entry must be a string")
-    if text == "":
-        raise ValueError("entry is empty")
-    if text.strip() == "":
-        raise ValueError("entry is only whitespace")
-    if "\n" in text or "\r" in text:
-        raise ValueError("entry must be exactly one line (no newline characters)")
-    if len(text) > MAX_CHARS:
+
+def _check_shape(candidate: str) -> None:
+    """Reject text that is not one clean, non-blank line of bounded length."""
+    if "\n" in candidate or "\r" in candidate:
+        raise ValueError("the excuse must fit on exactly one line")
+    if candidate == "":
+        raise ValueError("the excuse is empty")
+    if candidate.strip() == "":
+        raise ValueError("the excuse is blank (whitespace only)")
+    if len(candidate) > CHAR_LIMIT:
         raise ValueError(
-            f"entry is {len(text)} characters, over the {MAX_CHARS} limit"
+            f"the excuse runs {len(candidate)} characters, "
+            f"past the {CHAR_LIMIT}-character ceiling"
         )
-    # Valid UTF-8: must encode cleanly.
+
+
+def _check_encoding(candidate: str) -> None:
+    """Reject text that cannot round-trip through UTF-8 cleanly."""
     try:
-        text.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"entry is not valid UTF-8-encodable text: {exc}") from exc
-    for ch in text:
-        category = unicodedata.category(ch)
-        # Cc (control), Cf (format), Cs (surrogate), Zl/Zp (line/paragraph
-        # separators) are not allowed in a clean one-line entry.
-        if category in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+        candidate.encode("utf-8")
+    except UnicodeEncodeError as problem:
+        raise ValueError(
+            f"the excuse is not encodable as UTF-8: {problem}"
+        ) from problem
+
+
+def _check_characters(candidate: str) -> None:
+    """Reject control, format, surrogate and separator characters."""
+    for ch in candidate:
+        if _is_forbidden(ch):
             raise ValueError(
-                f"entry contains a forbidden character U+{ord(ch):04X} "
-                f"(category {category})"
+                f"the excuse holds a banned character U+{ord(ch):04X} "
+                f"from category {unicodedata.category(ch)}"
             )
 
 
-def output_path(output_dir: str) -> Path:
-    return Path(output_dir) / "entry.txt"
+def check_entry(candidate: str) -> None:
+    """Accept one clean line of 1-200 characters; raise ValueError otherwise.
+
+    The candidate runs through the stages in order — shape, then
+    encoding, then a per-character sweep — and the first stage to
+    object reports the problem.
+    """
+    if not isinstance(candidate, str):
+        raise ValueError("the excuse must be text, not another type")
+    for stage in (_check_shape, _check_encoding, _check_characters):
+        stage(candidate)
 
 
-def write_entry(output_dir: str) -> Path:
-    """Validate, write (no trailing newline), then read back and verify
-    the file's bytes equal exactly what was intended."""
-    validate(ENTRY)
-    data = ENTRY.encode("utf-8")
-    path = output_path(output_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    # Read-back verification: fail loudly on any mismatch.
-    actual = path.read_bytes()
-    if actual != data:
+def _entry_bytes() -> bytes:
+    """The excuse as the exact bytes the output file must hold."""
+    return ENTRY.encode("utf-8")
+
+
+def entry_path(directory: str) -> Path:
+    """Where the excuse lands for a given output directory."""
+    return Path(directory) / "entry.txt"
+
+
+def _read_back_matches(path: Path, expected: bytes) -> bool:
+    """True when the file on disk holds exactly the expected bytes."""
+    return path.read_bytes() == expected
+
+
+def publish_entry(directory: str) -> Path:
+    """Check the excuse, write it with no trailing newline, confirm it.
+
+    The file is read back after writing; any mismatch raises loudly
+    instead of leaving a wrong file behind.
+    """
+    check_entry(ENTRY)
+    payload = _entry_bytes()
+    target = entry_path(directory)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    if not _read_back_matches(target, payload):
+        seen = target.read_bytes()
         raise RuntimeError(
-            f"read-back verification failed for {path}: "
-            f"wrote {len(data)} bytes, read back {len(actual)} bytes"
+            f"read-back mismatch for {target}: "
+            f"sent {len(payload)} bytes but found {len(seen)}"
         )
-    return path
+    return target
 
 
-def verify_only(output_dir: str) -> int:
-    """Check an already-written entry.txt against the intended entry."""
-    path = output_path(output_dir)
-    if not path.is_file():
-        print(f"FAIL: {path} does not exist", file=sys.stderr)
+def check_written(directory: str) -> int:
+    """Confirm an existing entry.txt matches the intended excuse.
+
+    Returns 0 on a match, 1 with a plain-language FAIL line otherwise.
+    """
+    target = entry_path(directory)
+    if not target.is_file():
+        print(f"FAIL: no file at {target}", file=sys.stderr)
         return 1
-    actual = path.read_bytes()
+    raw = target.read_bytes()
     try:
-        text = actual.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        print(f"FAIL: {path} is not valid UTF-8: {exc}", file=sys.stderr)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as problem:
+        print(f"FAIL: {target} is not valid UTF-8: {problem}", file=sys.stderr)
         return 1
     try:
-        validate(text)
-    except ValueError as exc:
-        print(f"FAIL: {path} failed validation: {exc}", file=sys.stderr)
+        check_entry(text)
+    except ValueError as problem:
+        print(f"FAIL: {target} fails the checks: {problem}", file=sys.stderr)
         return 1
-    if actual != ENTRY.encode("utf-8"):
+    expected = _entry_bytes()
+    if raw != expected:
         print(
-            f"FAIL: {path} does not match the intended entry "
-            f"({len(actual)} bytes vs {len(ENTRY.encode('utf-8'))} expected)",
+            f"FAIL: {target} differs from the intended excuse "
+            f"({len(raw)} bytes on disk, {len(expected)} expected)",
             file=sys.stderr,
         )
         return 1
-    print(f"OK: {path} matches the intended entry ({len(actual)} bytes, no trailing newline)")
+    print(f"OK: {target} holds the intended excuse ({len(raw)} bytes, no trailing newline)")
     return 0
 
 
-def self_test() -> int:
-    """Negative cases (all must be rejected) plus positive determinism checks."""
+# Cases the self-test drives through check_entry. Each pair is a label
+# for the report plus a sample that must be rejected or accepted.
+REJECT_CASES = [
+    ("blank string", ""),
+    ("spaces and a tab only", "   \t  "),
+    ("201 characters", "x" * 201),
+    ("a newline in the middle", "first line\nsecond line"),
+    ("a carriage return in the middle", "first line\rsecond line"),
+    ("a tab inside", "hello\tworld"),
+    ("a bell character inside", "hello\x07world"),
+    ("a NUL inside", "hello\x00world"),
+    ("a zero-width space inside", "hello\u200bworld"),
+    ("a trailing newline", "hello\n"),
+]
+
+ACCEPT_CASES = [
+    ("the excuse itself", ENTRY),
+    ("a line of exactly 200 characters", "y" * 200),
+    ("one punctuation mark", "!"),
+    ("accented and dashed text", "caf\u00e9 \u2014 done by Monday."),
+]
+
+
+def _run_table(cases, should_pass: bool, failures: list) -> None:
+    """Drive one case table through check_entry and record the outcome.
+
+    ``should_pass`` says whether the samples are meant to be accepted;
+    anything else is a failure, collected in ``failures`` by label.
+    """
+    for label, sample in cases:
+        try:
+            check_entry(sample)
+            accepted = True
+        except ValueError as problem:
+            accepted = False
+            reason = problem
+        if accepted == should_pass:
+            verb = "accepted" if accepted else "rejected"
+            print(f"  PASS ({verb}): {label}")
+        elif accepted:
+            failures.append(label)
+            print(f"  FAIL (accepted, should reject): {label}")
+        else:
+            failures.append(label)
+            print(f"  FAIL (rejected, should accept): {label}: {reason}")
+
+
+def run_self_tests() -> int:
+    """Run the reject/accept tables plus the determinism spot-checks."""
     failures = []
 
-    def expect_reject(name: str, text: str) -> None:
-        try:
-            validate(text)
-        except ValueError:
-            print(f"  PASS (rejected): {name}")
-            return
-        failures.append(name)
-        print(f"  FAIL (accepted, should reject): {name}")
+    print("Self-test: samples that must be rejected")
+    _run_table(REJECT_CASES, should_pass=False, failures=failures)
 
-    def expect_accept(name: str, text: str) -> None:
-        try:
-            validate(text)
-        except ValueError as exc:
-            failures.append(name)
-            print(f"  FAIL (rejected, should accept): {name}: {exc}")
-            return
-        print(f"  PASS (accepted): {name}")
+    print("Self-test: samples that must be accepted")
+    _run_table(ACCEPT_CASES, should_pass=True, failures=failures)
 
-    print("Self-test: negative cases (must all be rejected)")
-    expect_reject("empty line", "")
-    expect_reject("only whitespace", "   \t  ")
-    expect_reject("over 200 chars", "x" * 201)
-    expect_reject("two lines", "first line\nsecond line")
-    expect_reject("carriage return", "first line\rsecond line")
-    expect_reject("control character (tab)", "hello\tworld")
-    expect_reject("control character (bell)", "hello\x07world")
-    expect_reject("control character (NUL)", "hello\x00world")
-    expect_reject("format character (zero-width space)", "hello\u200bworld")
-    expect_reject("trailing newline", "hello\n")
-
-    print("Self-test: positive cases (must all be accepted)")
-    expect_accept("the entry itself", ENTRY)
-    expect_accept("exactly 200 chars", "y" * 200)
-    expect_accept("single character", "!")
-    expect_accept("unicode text", "caf\u00e9 \u2014 done by Monday.")
-
-    print("Self-test: determinism checks")
-    # The constant is stable and its length is well within the limit.
-    if len(ENTRY) > MAX_CHARS:
-        failures.append("entry over limit")
-        print(f"  FAIL: entry is {len(ENTRY)} chars, over {MAX_CHARS}")
+    print("Self-test: determinism spot-checks")
+    payload = _entry_bytes()
+    if len(ENTRY) > CHAR_LIMIT:
+        failures.append("excuse over the limit")
+        print(f"  FAIL: excuse is {len(ENTRY)} chars, past {CHAR_LIMIT}")
     else:
-        print(f"  PASS: entry is {len(ENTRY)} chars, {len(ENTRY.encode('utf-8'))} bytes")
-    if ENTRY.encode("utf-8").decode("utf-8") != ENTRY:
-        failures.append("entry round-trip")
-        print("  FAIL: entry does not round-trip through UTF-8")
+        print(f"  PASS: excuse is {len(ENTRY)} chars, {len(payload)} bytes")
+    if payload.decode("utf-8") != ENTRY:
+        failures.append("excuse UTF-8 round-trip")
+        print("  FAIL: excuse does not survive a UTF-8 round-trip")
     else:
-        print("  PASS: entry round-trips through UTF-8")
+        print("  PASS: excuse survives a UTF-8 round-trip")
     if ENTRY != ENTRY.strip() or "\n" in ENTRY:
-        failures.append("entry has stray whitespace/newline")
-        print("  FAIL: entry has stray whitespace or a newline")
+        failures.append("excuse has stray whitespace or a newline")
+        print("  FAIL: excuse has stray whitespace or a newline")
     else:
-        print("  PASS: entry is a single clean line")
+        print("  PASS: excuse is one clean line, no stray whitespace")
 
     if failures:
-        print(f"Self-test FAILED: {len(failures)} failure(s): {', '.join(failures)}")
+        print(
+            f"Self-test FAILED: {len(failures)} failure(s): "
+            f"{', '.join(failures)}"
+        )
         return 1
-    print("Self-test PASSED: all negative cases rejected, all positive checks passed")
+    print("Self-test PASSED: every reject case refused, every accept case kept")
     return 0
 
 
-def main(argv=None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    """The command-line parser: self-test, verify-only, or write."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="run validation self-tests and exit",
+        help="run the validation self-tests, then exit",
     )
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="verify an already-written entry.txt against the intended entry",
+        help="check an existing entry.txt instead of writing one",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _output_directory() -> str:
+    """The output directory, from the environment or its default."""
+    return os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+
+
+def main(argv=None) -> int:
+    """Parse the flags and dispatch to the matching mode."""
+    args = _build_parser().parse_args(argv)
 
     if args.self_test:
-        return self_test()
+        return run_self_tests()
 
-    import os
-
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    directory = _output_directory()
 
     if args.verify_only:
-        return verify_only(output_dir)
+        return check_written(directory)
 
     try:
-        path = write_entry(output_dir)
-    except (ValueError, RuntimeError, OSError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        target = publish_entry(directory)
+    except (ValueError, RuntimeError, OSError) as problem:
+        print(f"ERROR: {problem}", file=sys.stderr)
         return 1
     print(
-        f"Wrote {path} ({len(ENTRY)} chars, "
-        f"{len(ENTRY.encode('utf-8'))} bytes, no trailing newline)"
+        f"Wrote {target} ({len(ENTRY)} chars, "
+        f"{len(_entry_bytes())} bytes, no trailing newline)"
     )
     return 0
 
